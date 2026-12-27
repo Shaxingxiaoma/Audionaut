@@ -1,0 +1,77 @@
+name: build-windows-cli
+
+on:
+  push:
+    branches: [ci/windows-cli]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cli:
+    runs-on: windows-2025
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout with all submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Configure AudionautCli
+        run: >
+          cmake -B build -S Audionaut/Catch2Tests
+          -DAUDIONAUT_BUILD_CLI=ON
+          -DAUDIONAUT_ENABLE_DEMUCS=OFF
+          -DAUDIONAUT_ENABLE_COVERAGE=OFF
+
+      - name: Build AudionautCli Release
+        run: cmake --build build --config Release --target AudionautCli --parallel
+
+      - name: Smoke test CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Get-ChildItem -Path build -Recurse -Filter AudionautCli.exe -File |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $exe) { throw 'AudionautCli.exe was not produced' }
+          Write-Host "CLI: $($exe.FullName) ($($exe.Length) bytes)"
+          & $exe.FullName --help
+          if ($LASTEXITCODE -ne 0) { throw "--help failed: $LASTEXITCODE" }
+          & $exe.FullName info Audionaut/Catch2Tests/TestFiles/Sessions/simple-sine.audium --json
+          if ($LASTEXITCODE -ne 0) { throw "JSON info smoke test failed: $LASTEXITCODE" }
+
+      - name: Stage executable and VC runtime DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path artifact -Force | Out-Null
+          $exe = Get-ChildItem -Path build -Recurse -Filter AudionautCli.exe -File |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          Copy-Item $exe.FullName artifact/AudionautCli.exe -Force
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $crtDir = Get-ChildItem "$vsPath\VC\Redist\MSVC" -Directory |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\Microsoft.VC143.CRT' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+          if ($crtDir) {
+            Write-Host "Bundling VC runtime from $crtDir"
+            Copy-Item "$crtDir\*.dll" artifact/ -Force
+          } else {
+            Write-Host '::warning::VC runtime redist directory was not found'
+          }
+
+          Get-ChildItem artifact | Select-Object Name,Length | Format-Table -AutoSize
+
+      - name: Upload Windows CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: audionaut-cli-windows-x64
+          path: artifact/*
+          if-no-files-found: error
+          retention-days: 14
